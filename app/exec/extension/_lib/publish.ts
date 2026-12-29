@@ -24,7 +24,6 @@ export class GalleryBase {
 	public static validated = "__validated";
 
 	private vsixInfoPromise: Promise<CoreExtInfo>;
-	private oidcRefreshAttempted = false;
 
 	/**
 	 * Constructor
@@ -135,30 +134,34 @@ export class GalleryBase {
 
 	public getValidationStatus(version?: string): Promise<string> {
 		return this.getExtInfo().then(extInfo => {
-			return this.galleryClient
-				.getExtension(
-					null,
-					extInfo.publisher,
-					extInfo.id,
-					extInfo.version,
-					GalleryInterfaces.ExtensionQueryFlags.IncludeVersions,
-				)
-				.then(ext => {
-					return this.extToValidationStatus(ext, version);
-				})
-				.catch(err => {
-					const statusCode = err?.statusCode || err?.status;
-					if (statusCode === 401 && this.refreshGalleryClient && !this.oidcRefreshAttempted) {
-						this.oidcRefreshAttempted = true;
-						return this.refreshGalleryClient()
-							.then(client => {
-								this.galleryClient = client;
-								return this.getValidationStatus(version);
-							});
-					}
-					throw err;
-				});
+			return this.getValidationStatusForExtension(extInfo, version, false);
 		});
+	}
+
+	private getValidationStatusForExtension(
+		extInfo: CoreExtInfo,
+		version: string | undefined,
+		refreshAttempted: boolean,
+	): Promise<string> {
+		return this.galleryClient
+			.getExtension(
+				null,
+				extInfo.publisher,
+				extInfo.id,
+				extInfo.version,
+				GalleryInterfaces.ExtensionQueryFlags.IncludeVersions,
+			)
+			.then(ext => this.extToValidationStatus(ext, version))
+			.catch(err => {
+				const statusCode = err?.statusCode || err?.status;
+				if (statusCode === 401 && this.refreshGalleryClient && !refreshAttempted) {
+					return this.refreshGalleryClient().then(client => {
+						this.galleryClient = client;
+						return this.getValidationStatusForExtension(extInfo, version, true);
+					});
+				}
+				throw err;
+			});
 	}
 
 	public extToValidationStatus(extension: GalleryInterfaces.PublishedExtension, version?: string): string {

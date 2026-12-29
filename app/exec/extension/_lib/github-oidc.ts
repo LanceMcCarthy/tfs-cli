@@ -74,10 +74,17 @@ export async function getMarketplaceOidcCredential(publisherName: string): Promi
 			},
 			body: JSON.stringify({ publisherName }),
 		},
+		[idToken],
 	);
 }
 
-async function requestTokenField(url: string, operation: string, field: string, init: RequestInit): Promise<string> {
+async function requestTokenField(
+	url: string,
+	operation: string,
+	field: string,
+	init: RequestInit,
+	secretsToRedact: string[] = [],
+): Promise<string> {
 	let response: Response;
 	try {
 		response = await fetch(url, {
@@ -93,8 +100,14 @@ async function requestTokenField(url: string, operation: string, field: string, 
 		let message: string = null;
 		try {
 			const body = await response.json() as Record<string, unknown>;
+			const responseSecrets = [body.credential, body.value]
+				.filter((secret): secret is string => typeof secret === "string" && secret.length > 0);
+			responseSecrets.forEach(maskInGitHubActions);
 			if (typeof body.message === "string" && body.message.trim()) {
-				message = body.message.trim().slice(0, 300);
+				message = [...secretsToRedact, ...responseSecrets]
+					.filter(secret => secret.length > 0)
+					.reduce((safeMessage, secret) => safeMessage.split(secret).join("[REDACTED]"), body.message.trim())
+					.slice(0, 300);
 			}
 		} catch {
 			// Non-JSON exchange errors must not leak response content.

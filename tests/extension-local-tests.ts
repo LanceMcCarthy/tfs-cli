@@ -5,6 +5,8 @@ import fs = require('fs');
 import os = require('os');
 import { GalleryApi } from 'azure-devops-node-api/GalleryApi';
 import { ExtensionPublish } from '../app/exec/extension/publish';
+import publishUtils = require('../app/exec/extension/_lib/publish');
+import { getMarketplaceOidcCredential } from '../app/exec/extension/_lib/github-oidc';
 import common = require('../app/lib/common');
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 const AdmZip = require('adm-zip');
@@ -87,12 +89,45 @@ describe('Extension publish authentication', function() {
         return new ExtensionPublish(['--vsix', vsixPath, '--no-prompt', '--no-wait-validation', ...authArgs]);
     }
 
-    function expectRejection(action: Promise<unknown>, message: RegExp): Promise<void> {
+    function expectRejection(action: Promise<unknown>, message: RegExp): Promise<Error> {
         return action.then(
             () => assert.fail(`Expected rejection matching ${message}`),
-            (err: Error) => assert(message.test(err.message), err.message)
+            (err: Error) => {
+                assert(message.test(err.message), err.message);
+                return err;
+            }
         );
     }
+
+    it('refreshes an expired validation credential once per poll', async () => {
+        await withPublishMocks(async () => {
+            const unauthorized = Object.assign(new Error('Unauthorized'), { statusCode: 401 });
+            const initialClient = new GalleryApi('https://marketplace.visualstudio.com', [], { allowRedirects: false });
+            initialClient.getExtension = async () => { throw unauthorized; };
+            const refreshedClient = new GalleryApi('https://marketplace.visualstudio.com', [], { allowRedirects: false });
+            let refreshedCalls = 0;
+            refreshedClient.getExtension = async () => {
+                if (refreshedCalls++ === 1) {
+                    throw unauthorized;
+                }
+                return { versions: [] };
+            };
+            const finalClient = new GalleryApi('https://marketplace.visualstudio.com', [], { allowRedirects: false });
+            finalClient.getExtension = async () => ({ versions: [] });
+            let refreshCount = 0;
+            const publisher = new publishUtils.PackagePublisher(
+                { galleryUrl: 'https://marketplace.visualstudio.com' },
+                initialClient,
+                { id: 'my-extension', publisher: 'test-publisher', version: '1.0.0' },
+                async () => (++refreshCount === 1 ? refreshedClient : finalClient)
+            );
+            publisher.extToValidationStatus = () => 'pending';
+
+            assert.strictEqual(await publisher.getValidationStatus(), 'pending');
+            assert.strictEqual(await publisher.getValidationStatus(), 'pending');
+            assert.strictEqual(refreshCount, 2);
+        });
+    });
 
     for (const [mode, operation] of [['oidc', 'create'], ['oidc', 'update'], ['pat', 'update']]) {
         it(`publishes using the ${mode} credential with the existing Gallery ${operation} path`, async () => {
@@ -191,12 +226,61 @@ describe('Extension publish authentication', function() {
         await withPublishMocks(async () => {
             globalThis.fetch = async url => String(url).startsWith('https://runner.example/')
                 ? new Response(JSON.stringify({ value: 'workflow-id' }))
-                : new Response(JSON.stringify({ message: 'repository policy does not match' }), { status: 403 });
+                : new Response(JSON.stringify({
+                    message: 'repository policy does not match: workflow-id leaked-credential',
+                    credential: 'leaked-credential'
+                }), { status: 403 });
             const cmd = publishCommand('--auth-type', 'oidc');
             await cmd.ensureInitialized();
-            await expectRejection(cmd.exec(),
+            const error = await expectRejection(cmd.exec(),
                 /Marketplace OIDC token exchange.*HTTP 403.*repository policy does not match.*exact repository owner/
             );
+            assert(!error.message.includes('workflow-id'));
+            assert(!error.message.includes('leaked-credential'));
+        });
+    });
+
+    it('suggests the publisher ID for 404s and truncates exchange messages', async () => {
+        await withPublishMocks(async () => {
+            let status = 404;
+            let message = 'publisher not found';
+            globalThis.fetch = async url => String(url).startsWith('https://runner.example/')
+                ? new Response(JSON.stringify({ value: 'workflow-id' }))
+                : new Response(JSON.stringify({ message }), { status });
+            const cmd = publishCommand('--auth-type', 'oidc');
+            await cmd.ensureInitialized();
+            const notFound = await expectRejection(cmd.exec(), /HTTP 404.*publisher ID is the publisher's ID/);
+            assert(notFound.message.includes('publisher not found'));
+
+            status = 403;
+            message = 'x'.repeat(350);
+            const truncated = await expectRejection(cmd.exec(), /HTTP 403/);
+            const detail = truncated.message.match(/HTTP 403\)\. (x+) The Trusted Publishing/);
+            assert.strictEqual(detail?.[1].length, 300);
+        });
+    });
+
+    it('masks both GitHub OIDC bearer credentials', async () => {
+        await withPublishMocks(async () => {
+            const writes: string[] = [];
+            const originalWrite = process.stdout.write;
+            process.stdout.write = ((chunk: string | Uint8Array) => {
+                writes.push(String(chunk));
+                return true;
+            }) as typeof process.stdout.write;
+            process.env.GITHUB_ACTIONS = 'true';
+            globalThis.fetch = async url => String(url).startsWith('https://runner.example/')
+                ? new Response(JSON.stringify({ value: 'workflow-id' }))
+                : new Response(JSON.stringify({ credential: 'marketplace-session' }));
+            try {
+                await getMarketplaceOidcCredential('test-publisher');
+            } finally {
+                process.stdout.write = originalWrite;
+            }
+            assert.deepStrictEqual(writes, [
+                '::add-mask::workflow-id\n',
+                '::add-mask::marketplace-session\n'
+            ]);
         });
     });
 });
