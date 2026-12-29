@@ -140,6 +140,8 @@ describe('Extension publish authentication', function() {
                 assert.strictEqual(requests[1].url, 'https://marketplace.visualstudio.com/_apis/gallery/token?api-version=7.2-preview.1');
                 assert.strictEqual(requests[1].init.method, 'POST');
                 assert.strictEqual(new Headers(requests[1].init.headers).get('Authorization'), 'FederatedToken workflow-id');
+                assert.strictEqual(new Headers(requests[0].init.headers).get('User-Agent')?.startsWith('tfx-cli/'), true);
+                assert.strictEqual(new Headers(requests[1].init.headers).get('User-Agent')?.startsWith('tfx-cli/'), true);
                 assert.deepStrictEqual(JSON.parse(String(requests[1].init.body)), { publisherName: 'test-publisher' });
                 assert(requests.every(({ init }) => init.redirect === 'error'));
             });
@@ -156,8 +158,18 @@ describe('Extension publish authentication', function() {
         });
     });
 
+    it('rejects share-with before requesting a token', async () => {
+        await withPublishMocks(async () => {
+            await expectRejection(
+                publishCommand('--auth-type', 'github-oidc', '--share-with', 'my-org').ensureInitialized(),
+                /cannot be combined with --share-with/
+            );
+        });
+    });
+
     it('reports missing runner credentials without prompting for a PAT', async () => {
         await withPublishMocks(async () => {
+            process.env.GITHUB_ACTIONS = 'true';
             delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
             const cmd = publishCommand('--auth-type', 'oidc');
             await cmd.ensureInitialized();
@@ -165,15 +177,25 @@ describe('Extension publish authentication', function() {
         });
     });
 
-    it('fails closed and does not print the response body when Marketplace rejects the exchange', async () => {
+    it('names each missing runner credential and provides the appropriate hint', async () => {
+        await withPublishMocks(async () => {
+            delete process.env.ACTIONS_ID_TOKEN_REQUEST_URL;
+            delete process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
+            const cmd = publishCommand('--auth-type', 'github-oidc');
+            await cmd.ensureInitialized();
+            await expectRejection(cmd.exec(), /missing ACTIONS_ID_TOKEN_REQUEST_URL and ACTIONS_ID_TOKEN_REQUEST_TOKEN.*only works inside a GitHub Actions job/);
+        });
+    });
+
+    it('reports actionable Marketplace exchange failures without printing bearer values', async () => {
         await withPublishMocks(async () => {
             globalThis.fetch = async url => String(url).startsWith('https://runner.example/')
                 ? new Response(JSON.stringify({ value: 'workflow-id' }))
-                : new Response('sensitive response content', { status: 403 });
+                : new Response(JSON.stringify({ message: 'repository policy does not match' }), { status: 403 });
             const cmd = publishCommand('--auth-type', 'oidc');
             await cmd.ensureInitialized();
             await expectRejection(cmd.exec(),
-                /^Marketplace OIDC token exchange.*\(HTTP 403\)\.$/
+                /Marketplace OIDC token exchange.*HTTP 403.*repository policy does not match.*exact repository owner/
             );
         });
     });

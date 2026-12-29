@@ -398,8 +398,8 @@ export abstract class TfCommand<TArguments extends CoreArguments, TResult> {
 			this.commandArgs.password.val(true),
 		]).then(values => {
 			const [authType, token, username, password] = values;
-			if (authType?.toLowerCase() === "oidc") {
-				throw new Error("OIDC authentication is only supported by 'tfx extension publish' and does not require login.");
+			if (["github-oidc", "oidc"].indexOf(authType?.toLowerCase()) >= 0) {
+				throw new Error("GitHub OIDC authentication is only supported by 'tfx extension publish' and does not require login.");
 			}
 			if (username && password) {
 				return getBasicHandler(username, password);
@@ -500,7 +500,7 @@ export abstract class TfCommand<TArguments extends CoreArguments, TResult> {
 						let pr = argObj.val().then(value => {
 							// OIDC is only valid for publish, but saved options are shared by the command group.
 							if (["username", "password", "save", "token", "help"].indexOf(arg) < 0 &&
-								!(arg === "authType" && typeof value === "string" && value.toLowerCase() === "oidc")) {
+								!(arg === "authType" && typeof value === "string" && ["github-oidc", "oidc"].indexOf(value.toLowerCase()) >= 0)) {
 								_.set(newToCache, cacheKey + "." + arg, value);
 							}
 						});

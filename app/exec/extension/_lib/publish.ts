@@ -24,12 +24,18 @@ export class GalleryBase {
 	public static validated = "__validated";
 
 	private vsixInfoPromise: Promise<CoreExtInfo>;
+	private oidcRefreshAttempted = false;
 
 	/**
 	 * Constructor
 	 * @param PublishSettings
 	 */
-	constructor(protected settings: PublishSettings, protected galleryClient: IGalleryApi, extInfo?: CoreExtInfo) {
+	constructor(
+		protected settings: PublishSettings,
+		protected galleryClient: IGalleryApi,
+		extInfo?: CoreExtInfo,
+		protected refreshGalleryClient?: () => Promise<IGalleryApi>,
+	) {
 		if (extInfo) {
 			this.vsixInfoPromise = Promise.resolve(extInfo);
 		}
@@ -139,6 +145,18 @@ export class GalleryBase {
 				)
 				.then(ext => {
 					return this.extToValidationStatus(ext, version);
+				})
+				.catch(err => {
+					const statusCode = err?.statusCode || err?.status;
+					if (statusCode === 401 && this.refreshGalleryClient && !this.oidcRefreshAttempted) {
+						this.oidcRefreshAttempted = true;
+						return this.refreshGalleryClient()
+							.then(client => {
+								this.galleryClient = client;
+								return this.getValidationStatus(version);
+							});
+					}
+					throw err;
 				});
 		});
 	}
